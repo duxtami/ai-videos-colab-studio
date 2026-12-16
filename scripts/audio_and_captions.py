@@ -86,7 +86,7 @@ def synthesize_sarvam_lines(lines, takes_dir: Path, model: str, speaker: str, pa
 async def _edge_tts_line(text: str, voice: str, rate: str, mp3_path: Path):
     import edge_tts
 
-    comm = edge_tts.Communicate(text, voice=voice, rate=rate)
+    comm = edge_tts.Communicate(text, voice=voice, rate=rate, boundary="WordBoundary")
     words = []
     audio_chunks = []
     async for msg in comm.stream():
@@ -97,8 +97,49 @@ async def _edge_tts_line(text: str, voice: str, rate: str, mp3_path: Path):
             t0 = msg["offset"] / 10_000_000.0
             dt = msg["duration"] / 10_000_000.0
             words.append({"w": msg["text"], "t0": t0, "t1": t0 + dt})
-    mp3_path.write_bytes(b"".join(audio_chunks))
+    raw = b"".join(audio_chunks)
+    if not raw:
+        raise RuntimeError("edge-tts returned empty audio stream.")
+    mp3_path.write_bytes(raw)
     return words
+
+
+def synthesize_gtts_lines(lines, takes_dir: Path, lang: str = "hi", tld: str = "co.in"):
+    try:
+        from gtts import gTTS
+    except ImportError:
+        run([sys.executable, "-m", "pip", "install", "-q", "gTTS"])
+        from gtts import gTTS
+
+    takes_dir.mkdir(parents=True, exist_ok=True)
+    segments = []
+    for idx, line in enumerate(lines, 1):
+        sig = hashlib.sha256(json.dumps(["gtts", line, lang, tld]).encode()).hexdigest()[:12]
+        mp3_path = takes_dir / f"{idx:02d}-{sig}.mp3"
+        wav_path = takes_dir / f"{idx:02d}-{sig}.wav"
+        if not wav_path.is_file():
+            gTTS(text=line, lang=lang, tld=tld).save(str(mp3_path))
+            run(["ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(mp3_path), "-ar", "24000", "-ac", "1", str(wav_path)])
+        with wave.open(str(wav_path)) as w:
+            dur = w.getnframes() / float(w.getframerate())
+        segments.append({"line": line, "wav": wav_path, "duration": dur})
+    return segments
+
+
+def synthesize_silent_lines(lines, takes_dir: Path):
+    takes_dir.mkdir(parents=True, exist_ok=True)
+    rate = 24000
+    segments = []
+    for idx, line in enumerate(lines, 1):
+        dur = max(1.8, len(line.split()) / 2.4)
+        wav_path = takes_dir / f"{idx:02d}-silent.wav"
+        with wave.open(str(wav_path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(b"\x00\x00" * round(dur * rate))
+        segments.append({"line": line, "wav": wav_path, "duration": dur})
+    return segments
 
 
 def synthesize_edge_lines(lines, takes_dir: Path, voice: str, rate: str):
@@ -421,7 +462,7 @@ def main():
     p.add_argument("--script", type=Path, default=Path("./script.txt"))
     p.add_argument("--voice-file", type=Path, default=None, help="Existing voiceover audio file")
     p.add_argument("--music-file", type=Path, default=None, help="Optional background music track")
-    p.add_argument("--tts-mode", choices=["auto", "sarvam", "edge", "custom"], default="auto")
+    p.add_argument("--tts-mode", choices=["auto", "sarvam", "edge", "gtts", "silent", "custom"], default="auto")
     p.add_argument("--sarvam-model", default="bulbul:v4-flash")
     p.add_argument("--sarvam-speaker", default="shubh_hi_stories_mixed")
     p.add_argument("--edge-voice", default="hi-IN-MadhurNeural")
@@ -484,22 +525,39 @@ def main():
                 raise RuntimeError(f"No voice_file provided and script not found/empty at {script_path}")
             api_key = os.getenv("SARVAM_API_KEY", "").strip()
             mode = tts_mode
-            if mode == "auto":
-                mode = "sarvam" if api_key else "edge"
-            mode_used = mode
-            if mode == "sarvam":
-                speaker = cfg.get("sarvam_speaker", args.sarvam_speaker)
-                model = cfg.get("sarvam_model", args.sarvam_model)
-                segs = synthesize_sarvam_lines(
-                    lines, build_dir / "takes", model, speaker, float(cfg.get("pace", args.pace)),
-                    cfg.get("language_code", args.language_code), api_key,
-                )
-                timeline, total_dur = stitch_wavs(segs, voice_wav)
-            elif mode == "edge":
-                segs = synthesize_edge_lines(lines, build_dir / "takes", cfg.get("edge_voice", args.edge_voice), "+0%")
-                timeline, total_dur = stitch_wavs(segs, voice_wav)
-            else:
+            if mode == "custom":
                 raise RuntimeError("tts_mode=custom requires a valid voice_file.")
+            if mode == "auto":
+                attempts = (["sarvam"] if api_key else []) + ["edge", "gtts", "silent"]
+            else:
+                attempts = [mode]
+
+            segs = None
+            last_err = None
+            for cand in attempts:
+                try:
+                    if cand == "sarvam":
+                        speaker = cfg.get("sarvam_speaker", args.sarvam_speaker)
+                        model = cfg.get("sarvam_model", args.sarvam_model)
+                        segs = synthesize_sarvam_lines(
+                            lines, build_dir / "takes", model, speaker, float(cfg.get("pace", args.pace)),
+                            cfg.get("language_code", args.language_code), api_key,
+                        )
+                    elif cand == "edge":
+                        segs = synthesize_edge_lines(lines, build_dir / "takes", cfg.get("edge_voice", args.edge_voice), "+0%")
+                    elif cand == "gtts":
+                        lang = cfg.get("language_code", args.language_code).split("-")[0] or "hi"
+                        segs = synthesize_gtts_lines(lines, build_dir / "takes", lang=lang)
+                    elif cand == "silent":
+                        segs = synthesize_silent_lines(lines, build_dir / "takes")
+                    mode_used = cand
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    print(f"[TTS] {cand} failed ({exc}); trying fallback..." if cand != attempts[-1] else f"[TTS] {cand} failed: {exc}", file=sys.stderr, flush=True)
+            if segs is None:
+                raise RuntimeError(f"All TTS modes failed: {last_err}")
+            timeline, total_dur = stitch_wavs(segs, voice_wav)
 
         phrases = chunk_phrases(timeline, max_words=int(cfg.get("caption_max_words", 5)))
         srt_path.parent.mkdir(parents=True, exist_ok=True)
