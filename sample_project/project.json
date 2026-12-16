@@ -1,0 +1,21 @@
+{
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+  "samples": 48,
+  "duration": 14.0,
+  "blend_file": "",
+  "voice_file": "",
+  "music_file": "",
+  "tts_mode": "auto",
+  "sarvam_model": "bulbul:v4-flash",
+  "sarvam_speaker": "shubh_hi_stories_mixed",
+  "edge_voice": "hi-IN-MadhurNeural",
+  "language_code": "hi-IN",
+  "pace": 1.0,
+  "caption_style": "clean",
+  "caption_max_words": 5,
+  "auto_ambient": true,
+  "music_gain_db": -18.0,
+  "assets": []
+}
